@@ -5,6 +5,9 @@ name: Scrape into Supabase
 on:
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 concurrency:
   group: scrape
   cancel-in-progress: false

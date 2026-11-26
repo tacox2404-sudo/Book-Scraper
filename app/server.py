@@ -1,6 +1,7 @@
 """Library app: browse the scraped books in Supabase.
 
-    python app/server.py            # then open http://localhost:8000
+    python app/server.py            # Supabase (needs .env), then open http://localhost:8000
+    python app/server.py --db books.db   # local SQLite file, no keys needed
 
 The tables are locked by RLS, so the browser never talks to Supabase directly: this small
 server holds the service_role key and exposes a read-only JSON API to the page.
@@ -23,6 +24,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.sqlite_library import SqliteLibrary  # noqa: E402
 from scraper.supabase_client import SupabaseClient, SupabaseError  # noqa: E402
 
 STATIC = Path(__file__).parent / "static"
@@ -99,6 +101,33 @@ def _number(value: str) -> float:
     return n
 
 
+def sqlite_filters(params: dict[str, str]) -> dict:
+    """Validate the query string for the SQLite backend (same rules as book_filters)."""
+    where: dict = {"sort": params.get("sort", ""), "page": 1}
+    q = re.sub(r"[*%_\\]", " ", params.get("q", "")).strip()[:100].strip()
+    if q:
+        where["q"] = q
+    category = params.get("category", "")
+    if category:
+        if not SLUG_RE.match(category):
+            raise BadRequest("bad category")
+        where["category"] = category
+    if params.get("min_price"):
+        where["min_price"] = _number(params["min_price"])
+    if params.get("max_price"):
+        where["max_price"] = _number(params["max_price"])
+    if params.get("min_rating"):
+        rating = int(_number(params["min_rating"]))
+        if not 1 <= rating <= 5:
+            raise BadRequest("min_rating must be 1-5")
+        where["min_rating"] = rating
+    page = int(_number(params.get("page") or "1"))
+    if page < 1:
+        raise BadRequest("page must be >= 1")
+    where["page"] = page
+    return where
+
+
 class Library:
     """Read-only queries the page needs."""
 
@@ -138,7 +167,7 @@ class Library:
         return book
 
 
-def make_handler(library: Library):
+def make_handler(library):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url = urlparse(self.path)
@@ -147,6 +176,8 @@ def make_handler(library: Library):
                 if url.path == "/api/categories":
                     return self._json(library.categories())
                 if url.path == "/api/books":
+                    if isinstance(library, SqliteLibrary):
+                        return self._json(library.books(params, sqlite_filters(params)))
                     return self._json(library.books(params))
                 if url.path.startswith("/api/books/"):
                     book = library.book(url.path.rsplit("/", 1)[1])
@@ -174,6 +205,8 @@ def make_handler(library: Library):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
@@ -186,14 +219,26 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Serve the library app.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--db", help="serve a local SQLite file (made by `scrape.py --sink sqlite`) "
+                                 "instead of Supabase; no keys needed")
     args = ap.parse_args()
 
-    try:
-        client = SupabaseClient.from_env()
-    except SupabaseError as exc:
-        print(exc)
-        return 1
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(Library(client)))
+    if args.db:
+        try:
+            library = SqliteLibrary(args.db)
+        except FileNotFoundError:
+            print(f"{args.db} not found. Create it first: python scrape.py --sink sqlite --limit 100")
+            return 1
+        print(f"Source: local SQLite file {args.db}")
+    else:
+        try:
+            library = Library(SupabaseClient.from_env())
+        except SupabaseError as exc:
+            print(exc)
+            print("No Supabase keys? Try the keyless mode: python app/server.py --db books.db")
+            return 1
+        print("Source: Supabase")
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(library))
     print(f"Library open at http://{args.host}:{args.port}")
     try:
         server.serve_forever()

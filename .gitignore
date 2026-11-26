@@ -1,3 +1,20 @@
+# Secrets and local configuration
 .env
+.env.*
+!.env.example
+
+# Local data and generated files
 *.db
+*.db-journal
+*.sqlite
+
+# Python
 __pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
