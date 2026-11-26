@@ -1,14 +1,15 @@
 # Book Scraper: books.toscrape.com → database → library app
 
-> **Quick try (no account, no keys, about 3 minutes):** see [Run it](#4-setup-and-run-it).
-> Core commands: `pip install -r requirements.txt`, then `python scrape.py --sink sqlite`, then `python app/server.py --db books.db`, then open <http://localhost:8000>.
+> **What this project demonstrates:** web **scraping** (books.toscrape.com) → **Supabase** (hosted Postgres) as the database → a **library web app** on top, deployed on Render and fed by GitHub Actions. A keyless SQLite mode was added so the whole thing can also be run offline in 3 minutes. See [Supabase: how we used it](#supabase-how-we-used-it-and-the-evidence) and [Setup](#4-setup-and-run-it).
+>
+> Part of a 3-project submission: [Chrome extension](https://github.com/tacox2404-sudo/momentum-chrome-extension) · **Book Scraper (this repo)** · [TVmaze app](https://github.com/tacox2404-sudo/couch-control)
 
 ![The Reading Room: the library app showing 1,000 scraped books](docs/screenshots/library-home.png)
 
 | | |
 |---|---|
 | **Course project** | 2 of 3: *Books to Scrape: collect book data, store it in a database, present it through an interface* |
-| **Stack** | Python 3.11+, `requests`, `beautifulsoup4`, SQLite or Supabase (Postgres), a small standard-library web server, vanilla HTML/JS |
+| **Stack** | Python 3.11+, `requests` + `beautifulsoup4` (scraping), **Supabase / Postgres** (database), SQLite (offline fallback), standard-library web server, vanilla HTML/JS, Render (hosting), GitHub Actions (scrape job) |
 | **Tests** | 26 offline unit tests (`python -m unittest discover tests`) |
 | **Audit** | [AUDIT.md](AUDIT.md) |
 | **Design notes** | [docs/DESIGN.md](docs/DESIGN.md) |
@@ -46,12 +47,12 @@ categories 1 ──< books 1 ──< book_snapshots >── 1 scrape_runs
 | `scrape_runs` | `id` | when a run started/finished, status, pages scraped, error count |
 | `book_snapshots` | `(run_id, upc)` | price and stock of a book in a given run (the history) |
 
-Two interchangeable storage targets, same schema (`db/schema.sql` for Postgres, mirrored in `scraper/store.py` for SQLite):
+Two interchangeable storage targets behind one interface, same schema (`db/schema.sql` for Postgres, mirrored in `scraper/store.py` for SQLite):
 
 | Target | Use it for | Needs |
 |---|---|---|
-| **SQLite file `books.db`** (default) | Trying the project, grading, offline use | nothing |
-| **Supabase (Postgres)** | Shared, online database | a free Supabase project and its keys in `.env` |
+| **Supabase (Postgres)**: the original, primary design | Shared online database that the hosted app and the scheduled scrape use | a free Supabase project and its keys in `.env` |
+| **SQLite file `books.db`**: added at handover | Trying the project offline, without any account or keys | nothing |
 
 **Why it is built this way.** Upserts on the primary keys (`categories.slug`, `books.upc`) make re-runs safe: no duplicates, and each run only adds one `scrape_runs` row plus one snapshot per book. Prices are `numeric(10,2)`/`Decimal`, never floats. Row Level Security is enabled on all Supabase tables, so the browser can never read the database directly.
 
@@ -72,7 +73,15 @@ python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\
 pip install -r requirements.txt
 ```
 
-**A. Keyless mode (recommended for trying it out)**
+**A. Supabase mode (the original design)**
+
+1. Create a free project at <https://supabase.com>, open **SQL editor**, and run `db/schema.sql` (it creates the 4 linked tables and turns on Row Level Security).
+2. `cp .env.example .env` and fill in `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (Project Settings → API). `.env` is git-ignored; **never commit it**. (`python scripts/setup_supabase.py` can also do steps 1-2 automatically.)
+3. `python scripts/supabase_smoke_test.py` writes one row, reads it back and checks the tables.
+4. `python scrape.py --sink supabase --limit 40` (small first), then `python scrape.py --sink supabase` for the whole site.
+5. `python app/server.py` and open <http://localhost:8000>.
+
+**B. Keyless mode (no account, for a quick local try)**
 
 ```bash
 python -m unittest discover tests            # 26 offline tests
@@ -82,13 +91,6 @@ python app/server.py --db books.db           # open http://localhost:8000
 ```
 
 Use `--port 8080` if 8000 is taken. Run commands from the repository root.
-
-**B. Supabase mode (optional, shared online database)**
-
-1. Create a free project at <https://supabase.com>, open **SQL editor**, and run `db/schema.sql`.
-2. `cp .env.example .env` and fill in `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (Project Settings → API). `.env` is git-ignored; **never commit it**.
-3. `python scripts/supabase_smoke_test.py` (writes one row, reads it back).
-4. `python scrape.py --sink supabase --limit 40`, then `python app/server.py`.
 
 Optional deployment files (not needed to grade the project): `render.yaml` (hosting the app on Render) and `.github/workflows/scrape.yml` (a manual scrape into Supabase from GitHub Actions, using repository secrets).
 
@@ -115,10 +117,34 @@ GET /api/books/<upc>
 
 Every query parameter is validated or whitelisted before use, so user input never shapes the SQL/REST query beyond a literal value. In SQLite mode the database is opened **read-only**.
 
+## Supabase: how we used it, and the evidence
+
+Supabase was the database of this project from the first commit. The hosted free-tier project was later paused by Supabase after inactivity (free projects pause after 7 days), so the live demo can answer "database unreachable". Because it cannot be opened now, the evidence below is the **Git history**, which anyone can verify commit by commit.
+
+```
+books.toscrape.com ──scrape──▶ Python pipeline ──REST──▶ Supabase Postgres (RLS on)
+                                      ▲                         │ read-only API (key stays server-side)
+        GitHub Actions (manual run) ──┘                         ▼
+                                                    Library app on Render ──▶ browser
+```
+
+| Date | Commit | What it shows about Supabase |
+|---|---|---|
+| 2026-10-28 | [`9233b78`](https://github.com/tacox2404-sudo/Book-Scraper/commit/9233b78) | Postgres/Supabase schema (`db/schema.sql`), a Supabase sink, a Supabase REST client and a **smoke test** (`scripts/supabase_smoke_test.py`) |
+| 2026-10-28 | [`66c1843`](https://github.com/tacox2404-sudo/Book-Scraper/commit/66c1843) | Schema redesign after looking at the real data: columns that are "constant across all 1000 books" were dropped, keys simplified |
+| 2026-10-28 | [`b8642c1`](https://github.com/tacox2404-sudo/Book-Scraper/commit/b8642c1) | **Row Level Security** enabled, `scripts/setup_supabase.py` (creates tables, fetches the key, writes `.env`, smoke-tests, scrapes); data cleaning fixed duplicated descriptions in "926 of 998 books" already stored |
+| 2026-10-28 | [`3973dbb`](https://github.com/tacox2404-sudo/Book-Scraper/commit/3973dbb) | Library app reading Supabase through a server that keeps the `service_role` key off the browser |
+| 2026-11-18 | [`c831c76`](https://github.com/tacox2404-sudo/Book-Scraper/commit/c831c76) | Deployment: `render.yaml` (Render) and a GitHub Actions workflow that scrapes into Supabase; the app answers 503 instead of crashing when Supabase is unreachable |
+| 2026-11-26 | [`999b0b7`](https://github.com/tacox2404-sudo/Book-Scraper/commit/999b0b7) | Handover: keyless SQLite mode, tests, audit and docs added **on top of** the Supabase design |
+
+Where to look in the code: `db/schema.sql` (tables, foreign keys, RLS), `scraper/supabase_client.py` and `SupabaseSink` in `scraper/store.py` (writes with upserts), `app/server.py` (read-only API), `render.yaml`, `.github/workflows/scrape.yml`.
+
+What the handover did and did not verify: the scraper, parsers, validation, SQLite storage and library app were run end to end (1,000 books). The Supabase code path was **not** re-executed because the hosted project is paused and no keys are available to the auditor.
+
 ## 6. Learning
 
 * **Design before code.** The schema was slimmed down in a deliberate step (one key per table, a single price, no columns that are identical on every book). Storing less made the database easier to explain and query. See [docs/DESIGN.md](docs/DESIGN.md).
-* **Challenge: a database that is not always reachable.** The hosted Supabase free tier pauses after 7 days idle, which makes the live demo return "database unreachable". For this handover I added a **keyless SQLite mode** to the app (`app/sqlite_library.py`) behind the same interface, so anyone can run the whole project locally. It has its own tests (`tests/test_sqlite_library.py`).
+* **Challenge: a database that is not always reachable.** The hosted Supabase free tier pauses after 7 days idle, which makes the live demo return "database unreachable". For this handover I kept Supabase as the primary design and added a **keyless SQLite mode** to the app (`app/sqlite_library.py`) behind the same interface, so anyone can run the whole project locally. It has its own tests (`tests/test_sqlite_library.py`).
 * **Secrets and trust boundaries.** The Supabase `service_role` key bypasses Row Level Security, so it must live only on the server (`.env`, Render env vars, GitHub secrets) and never in the browser or in git. The browser only talks to the read-only API.
 * **Testing without the internet.** Parsers are pure functions tested on saved pages, so the suite runs offline in about a second.
 
@@ -128,9 +154,9 @@ Every query parameter is validated or whitelisted before use, so user input neve
 
 * Only books.toscrape.com is supported, and the data is fake practice data (not real prices).
 * No author field (the site has none). Only the current price/stock per run is tracked, and a single local run shows one snapshot per book until you scrape again.
-* The previously hosted demo (Render + Supabase, deployed from `render.yaml` under the teammate's accounts) depends on a free tier that sleeps/pauses and may return 503. It is **not** needed to run or grade the project.
+* The hosted demo (Render + Supabase, deployed from `render.yaml` under the teammate's accounts) depends on free tiers that sleep or pause. The Render app is up, but the paused Supabase project currently makes it answer 503. To bring it back, restore the project in the Supabase dashboard. Evidence of the Supabase work is documented [above](#supabase-how-we-used-it-and-the-evidence).
 * The app is a simple read-only viewer: no login, no editing, no automated scheduled scraping (the GitHub workflow is manual).
-* Supabase mode was not re-run end to end during the handover audit (no project keys available); SQLite mode was run end to end.
+* Supabase mode was not re-run during the handover audit (paused project, no keys); SQLite mode was run end to end.
 
 **AI tools, external code and collaboration**
 
